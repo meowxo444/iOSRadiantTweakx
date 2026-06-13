@@ -1,0 +1,9 @@
+Package: com.youlyplus.tidal
+Name: YouLy+ for TIDAL
+Version: 11.0.0
+Architecture: iphoneos-arm64
+Description: Line-by-line synced lyrics for TIDAL iOS, rendered in TIDAL's own native lyrics screen. Ports the YouLy+ userscript provider waterfall (LyricsPlus/KPoe mirrors, Radiant/Atomix, LRCLIB, KPoe catalog-normalize) to a native NSURLSession fetcher, then materializes a real Swift [LyricsSubtitle] array into the stock LyricsScene (ivar +0x130) so native sync, scroll, haptics, blur and RTL are reused unchanged. Keeps TIDAL's layout exactly as-is (no tinting, no custom UI); shows the native lyrics button when external lyrics are available. Adds word-by-word (karaoke) highlighting: because the native LyricsScene model is strictly line-level, a CADisplayLink layer (YLPKaraoke) repaints only the active line's native label each frame using per-word timing from Radiant/KPoe syllabus data, while line/scroll/focus/haptics stay native. Lines without word timing (e.g. LRCLIB) keep native line-level highlight. Translation and romanization remain out of scope.
+Maintainer: YouLy+
+Author: YouLy+ contributors / updated by Arena.ai Agent Mode
+Section: Tweaks
+Depends: mobilesubstrate, org.swift.libswift

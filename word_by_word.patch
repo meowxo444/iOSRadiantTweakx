@@ -1,0 +1,339 @@
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/Makefile iOSRadiantLyricsTweak_wbw/Makefile
+--- iOSRadiantLyricsTweak/Makefile	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/Makefile	2026-06-13 00:52:17.133965525 +0000
+@@ -7,9 +7,10 @@
+ 
+ TWEAK_NAME = YouLyPlusTidal
+ 
+-# Mixed Logos + ObjC + Swift. The Swift file materializes the native
+-# [LyricsSubtitle] value type; everything else is ObjC.
+-YouLyPlusTidal_FILES = Tweak.xm YLPModel.m YLPFetcher.m YLPController.m YLPSubtitleBridge.swift
++# Mixed Logos + ObjC + Swift. The Swift files materialize the native
++# [LyricsSubtitle] value type (YLPSubtitleBridge) and run the per-frame
++# word-by-word karaoke layer (YLPKaraoke); everything else is ObjC.
++YouLyPlusTidal_FILES = Tweak.xm YLPModel.m YLPFetcher.m YLPController.m YLPSubtitleBridge.swift YLPKaraoke.swift
+ 
+ YouLyPlusTidal_CFLAGS  = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
+ YouLyPlusTidal_SWIFTFLAGS = -swift-version 5
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/Tweak.xm iOSRadiantLyricsTweak_wbw/Tweak.xm
+--- iOSRadiantLyricsTweak/Tweak.xm	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/Tweak.xm	2026-06-13 00:52:49.360999892 +0000
+@@ -1,24 +1,33 @@
+ /**
+- * YouLy+ for TIDAL iOS — v10.0 (native-faithful rewrite)
++ * YouLy+ for TIDAL iOS — v11.0 (word-by-word)
+  *
+- * Goal (per the conversion blueprint + your constraints):
+- *   • Keep TIDAL's native lyrics layout EXACTLY as-is (no tinting, no custom UI).
+- *   • Line-by-line lyrics ONLY (no translation / romanization / word-by-word —
+- *     the native LyricsScene model is strictly line-based).
+- *   • Supply lyric content for tracks TIDAL's catalog lacks, rendered in the
+- *     stock LyricsScene, and make the native lyrics button appear when we have them.
++ * Goal:
++ *   • Keep TIDAL's native lyrics layout as-is (native cells, layout, scroll,
++ *     line-focus, haptics, blur, RTL are all reused unchanged).
++ *   • Line-by-line lyrics from the userscript's provider waterfall, rendered in
++ *     the stock LyricsScene; native lyrics button shown when we have content.
++ *   • NEW: word-by-word ("karaoke") highlighting. The native model is strictly
++ *     line-level (LyricsSubtitle { duration, text }), so word sync CANNOT live in
++ *     the native data model. Instead, YLPKaraoke (Swift) layers it on top: it
++ *     watches the native active-line index (focusedPosition +0x128) and, via a
++ *     CADisplayLink, repaints ONLY the active line's existing UILabel each frame
++ *     with a left-to-right fill driven by per-word timing from Radiant/KPoe
++ *     (`syllabus[]`). Lines without word timing (e.g. LRCLIB) keep the native
++ *     line-level highlight. Nothing else about the layout changes.
+  *
+  * How it works (all addresses/offsets verified against build 7555):
+  *   - YLPController detects the current track (PlayerScene track-change hook +
+  *     MPNowPlayingInfoCenter poll), runs the userscript's provider waterfall
+  *     (YLPFetcher: KPoe → Radiant → LRCLIB → catalog-normalize) off-main with
+- *     abort-on-change, and caches [YLPLine] keyed by track.
++ *     abort-on-change, and caches [YLPLine] (now incl. per-line [YLPWord]) by track.
+  *   - When LyricsScene appears (viewWillAppear:) or lyricsDidChange: fires with an
+- *     empty native array, YLPSceneWriter (Swift) materializes a real
++ *     empty native array, YLPSubtitleBridge (Swift) materializes a real
+  *     [LyricsSubtitle] and writes ivars +0x130 / +0x122 / +0x121, then reloadData.
+- *     Native sync, scroll, haptics, blur, RTL are all reused untouched.
+- *   - The native lyrics button (PlayerScene +0x270) is gently kept visible when we
+- *     have lines for the current track; its native didTapLyricsButton: action runs.
++ *   - If the result carries word timing, the per-line word breakdown is handed to
++ *     YLPKaraoke, which runs the display-link fill on the active line. It is torn
++ *     down on viewDidDisappear: and when a track has no word timing.
++ *   - The native lyrics button (PlayerScene +0x270) is kept visible when we have
++ *     lines for the current track; its native didTapLyricsButton: action runs.
+  *
+  * NOTE on the previous v9 implementation (now replaced):
+  *   - It wrote NSDictionary/millisecond data into a Swift [LyricsSubtitle] ivar
+@@ -94,6 +103,40 @@
+     free(times);
+     free(texts);
+     if (n > 0) NSLog(@"[YouLy+] injected %d lines into LyricsScene (%@)", n, synced ? @"synced" : @"manual");
++
++    // ---- word-by-word layer ----------------------------------------------
++    // If any line carries word timing, hand the per-line word breakdown to the
++    // Swift karaoke engine, which repaints the active line's native label each
++    // frame. Lines without words (e.g. LRCLIB) simply aren't included and keep
++    // the native line-level highlight.
++    if (n > 0 && synced && result.hasWordByWord) {
++        NSMutableArray *payload = [NSMutableArray array];
++        NSUInteger idx = 0;
++        for (YLPLine *l in result.lines) {
++            if (l.hasWordTiming) {
++                NSMutableArray *words = [NSMutableArray arrayWithCapacity:l.words.count];
++                for (YLPWord *w in l.words) {
++                    NSUInteger utf16len = [(w.text ?: @"") length];  // NSString length == UTF-16 units
++                    [words addObject:@{ @"s": @(w.startTime),
++                                        @"e": @(w.endTime),
++                                        @"n": @(utf16len),
++                                        @"bg": @(w.isBackground ? 1 : 0) }];
++                }
++                [payload addObject:@{ @"line": @(idx), @"ls": @(l.startTime), @"words": words }];
++            }
++            idx++;
++        }
++        if (payload.count) {
++            NSData *jd = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
++            if (jd) {
++                NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
++                ylp_karaoke_start(scenePtr, [js UTF8String]);
++                NSLog(@"[YouLy+] word-by-word: %lu lines karaoke-enabled", (unsigned long)payload.count);
++            }
++        }
++    } else {
++        ylp_karaoke_stop(scenePtr);   // no words for this track -> ensure no stale engine
++    }
+     return n > 0;
+ }
+ 
+@@ -138,6 +181,13 @@
+     YLPInjectIntoScene(self);
+ }
+ 
++// Tear down the per-frame karaoke display link when the lyrics screen goes away,
++// so we never touch a torn-down scene/collection view.
++- (void)viewDidDisappear:(BOOL)animated {
++    ylp_karaoke_stop((__bridge void *)self);
++    %orig;
++}
++
+ %end
+ 
+ // ============================================================================
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/YLPBridge.h iOSRadiantLyricsTweak_wbw/YLPBridge.h
+--- iOSRadiantLyricsTweak/YLPBridge.h	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/YLPBridge.h	2026-06-13 00:51:48.534821251 +0000
+@@ -20,6 +20,14 @@
+ // Current native lyricsSubtitleArray count for the scene (0 if empty).
+ int32_t ylp_native_line_count(void *scene);
+ 
++// Word-by-word layer (YLPKaraoke.swift). `jsonUTF8` is an array of
++//   { "line": <itemIndex>, "ls": <lineStartSec>,
++//     "words": [ { "s":start, "e":end, "n":utf16len, "bg":0|1 }, ... ] }
++// covering only lines that have word timing. Starts a CADisplayLink that repaints
++// the active line's native label each frame. Call ylp_karaoke_stop on teardown.
++void ylp_karaoke_start(void *scene, const char *jsonUTF8);
++void ylp_karaoke_stop(void *scene);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/YLPFetcher.m iOSRadiantLyricsTweak_wbw/YLPFetcher.m
+--- iOSRadiantLyricsTweak/YLPFetcher.m	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/YLPFetcher.m	2026-06-13 00:50:07.095603972 +0000
+@@ -62,6 +62,100 @@
+         || [x isEqualToString:@"..."] || [x isEqualToString:@"\u2026"] /* … */;
+ }
+ 
++// Parse a provider `syllabus`/word array into ordered YLPWord objects.
++// Both KPoe and Radiant give per-syllable { text, time(ms ABSOLUTE), duration(ms), isBackground }
++// (the userscript treats `time` as an absolute ms position, same as line times).
++// Returns nil if there aren't at least two timed entries.
++static NSArray<YLPWord *> *YLPParseSyllabus(id syl) {
++    if (![syl isKindOfClass:[NSArray class]] || [syl count] < 2) return nil;
++    NSMutableArray<YLPWord *> *out = [NSMutableArray array];
++    for (NSDictionary *s in syl) {
++        if (![s isKindOfClass:[NSDictionary class]]) continue;
++        NSString *txt = [s[@"text"] isKindOfClass:[NSString class]] ? s[@"text"] : @"";
++        if (!txt.length) continue;                     // skip empty syllables
++        double tMs = [s[@"time"] doubleValue];
++        double dMs = [s[@"duration"] doubleValue];
++        YLPWord *w = [YLPWord new];
++        w.text         = txt;                          // keep provider spacing verbatim
++        w.startTime    = tMs / 1000.0;
++        w.endTime      = (tMs + (dMs > 0 ? dMs : 0)) / 1000.0;
++        w.isBackground = [s[@"isBackground"] boolValue];
++        [out addObject:w];
++    }
++    if (out.count < 2) return nil;
++    // Fill any missing end time from the next word's start (so highlight never stalls).
++    for (NSUInteger i = 0; i < out.count; i++) {
++        YLPWord *w = out[i];
++        if (w.endTime <= w.startTime) {
++            w.endTime = (i + 1 < out.count) ? out[i + 1].startTime : w.startTime + 0.4;
++        }
++    }
++    return out;
++}
++
++// Attach words to a line AND make the line's display text exactly the
++// concatenation of the word substrings, so the karaoke engine can map highlight
++// ranges by simply walking word lengths (no fuzzy substring search). If the
++// concatenation has no internal spaces but multiple words, we join with single
++// spaces. If words are unusable, the line keeps its provider text with no words.
++static void YLPAttachWords(YLPLine *line, id syllabus) {
++    NSArray<YLPWord *> *words = YLPParseSyllabus(syllabus);
++    if (!words) return;
++
++    NSMutableString *concat = [NSMutableString string];
++    BOOL anySpace = NO;
++    for (YLPWord *w in words) {
++        [concat appendString:w.text];
++        if ([w.text rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location != NSNotFound) anySpace = YES;
++    }
++    NSString *display;
++    if (!anySpace && words.count > 1) {
++        // Provider gave bare tokens with no spacing — synthesize spaces and
++        // rewrite each word's text to include a trailing space so ranges align.
++        NSMutableString *spaced = [NSMutableString string];
++        NSMutableArray<YLPWord *> *fixed = [NSMutableArray arrayWithCapacity:words.count];
++        for (NSUInteger i = 0; i < words.count; i++) {
++            YLPWord *w = words[i];
++            NSString *t = (i + 1 < words.count) ? [w.text stringByAppendingString:@" "] : w.text;
++            YLPWord *nw = [YLPWord new];
++            nw.text = t; nw.startTime = w.startTime; nw.endTime = w.endTime; nw.isBackground = w.isBackground;
++            [fixed addObject:nw];
++            [spaced appendString:t];
++        }
++        words = fixed; display = spaced;
++    } else {
++        display = concat;
++    }
++    NSString *trimmed = YLPTrim(display);
++    if (!trimmed.length) return;
++
++    // Make concat(words) == line.text EXACTLY: trim leading ws from the first
++    // word and trailing ws from the last, so the engine can map highlight ranges
++    // by walking word lengths with zero ambiguity.
++    NSMutableArray<YLPWord *> *norm = [words mutableCopy];
++    if (norm.count) {
++        YLPWord *first = norm.firstObject;
++        NSString *ft = first.text;
++        while (ft.length && [[NSCharacterSet whitespaceCharacterSet] characterIsMember:[ft characterAtIndex:0]])
++            ft = [ft substringFromIndex:1];
++        YLPWord *nf = [YLPWord new]; nf.text = ft; nf.startTime = first.startTime; nf.endTime = first.endTime; nf.isBackground = first.isBackground;
++        norm[0] = nf;
++
++        YLPWord *last = norm.lastObject;
++        NSString *lt = last.text;
++        while (lt.length && [[NSCharacterSet whitespaceCharacterSet] characterIsMember:[lt characterAtIndex:lt.length-1]])
++            lt = [lt substringToIndex:lt.length-1];
++        YLPWord *nl = [YLPWord new]; nl.text = lt; nl.startTime = last.startTime; nl.endTime = last.endTime; nl.isBackground = last.isBackground;
++        norm[norm.count-1] = nl;
++    }
++    NSMutableString *exact = [NSMutableString string];
++    for (YLPWord *w in norm) [exact appendString:w.text];
++    if (!exact.length) return;
++
++    line.words = norm;
++    line.text  = exact;     // == concatenation of norm[i].text, guaranteed
++}
++
+ static NSString *YLPURLEncode(NSString *s) {
+     NSCharacterSet *allowed = [NSCharacterSet URLQueryAllowedCharacterSet];
+     NSMutableCharacterSet *set = [allowed mutableCopy];
+@@ -228,6 +322,7 @@
+         line.startTime = st;
+         line.isGap = YLPIsGapText(text);
+         line.text  = line.isGap ? @"" : YLPTrim(text);
++        if (!line.isGap) YLPAttachWords(line, i[@"syllabus"]);   // word-by-word (KPoe syllabus)
+         [lines addObject:line];
+     }
+     NSDictionary *meta = [json[@"metadata"] isKindOfClass:[NSDictionary class]] ? json[@"metadata"] : @{};
+@@ -284,6 +379,7 @@
+         line.startTime = st;
+         line.isGap = YLPIsGapText(text);
+         line.text  = line.isGap ? @"" : YLPTrim(text);
++        if (!line.isGap) YLPAttachWords(line, i[@"syllabus"]);   // word-by-word (Radiant "Word" syllabus)
+         [lines addObject:line];
+     }
+     NSDictionary *meta = [json[@"metadata"] isKindOfClass:[NSDictionary class]] ? json[@"metadata"] : @{};
+Only in iOSRadiantLyricsTweak_wbw: YLPKaraoke.swift
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/YLPModel.h iOSRadiantLyricsTweak_wbw/YLPModel.h
+--- iOSRadiantLyricsTweak/YLPModel.h	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/YLPModel.h	2026-06-13 00:48:45.987334303 +0000
+@@ -18,11 +18,26 @@
+     YLPSyncTypeSynced   = 1,   // timestamped lines -> native .timeSynced
+ };
+ 
++/// One karaoke word/syllable inside a line. Times are absolute seconds, same
++/// clock as YLPLine.startTime. Carried from Radiant ("Word" type) / KPoe
++/// (`syllabus[]`). LRCLIB has none -> the line simply has no words and falls
++/// back to native line-level highlight.
++@interface YLPWord : NSObject
++@property (nonatomic, assign) double    startTime;   // seconds
++@property (nonatomic, assign) double    endTime;     // seconds (startTime+duration)
++@property (nonatomic, copy)   NSString *text;        // the word/syllable substring (may include trailing space)
++@property (nonatomic, assign) BOOL      isBackground;// (ad-lib / background vocal) — rendered lighter
++@end
++
+ /// One displayable lyric line.
+ @interface YLPLine : NSObject
+ @property (nonatomic, assign) double    startTime;   // seconds (== native LyricsSubtitle.duration)
+ @property (nonatomic, copy)   NSString *text;
+ @property (nonatomic, assign) BOOL      isGap;       // instrumental / ♪ / … — filtered out before display
++/// Word-level timing for this line, in order. Empty/nil => no word sync available.
++@property (nonatomic, strong, nullable) NSArray<YLPWord *> *words;
++/// YES if this line has >= 2 timed words (worth karaoke-highlighting).
++@property (nonatomic, readonly) BOOL hasWordTiming;
+ @end
+ 
+ /// A full result for one track.
+@@ -30,6 +45,8 @@
+ @property (nonatomic, assign) YLPSyncType syncType;
+ @property (nonatomic, strong) NSArray<YLPLine *> *lines;   // gap lines already removed
+ @property (nonatomic, copy)   NSString *source;
++/// YES if at least one line carries word-level timing (karaoke is possible).
++@property (nonatomic, readonly) BOOL hasWordByWord;
+ @end
+ 
+ /// Track identity used to query the lyric providers.
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/YLPModel.m iOSRadiantLyricsTweak_wbw/YLPModel.m
+--- iOSRadiantLyricsTweak/YLPModel.m	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/YLPModel.m	2026-06-13 00:48:52.247217458 +0000
+@@ -1,9 +1,21 @@
+ #import "YLPModel.h"
+ 
++@implementation YLPWord
++@end
++
+ @implementation YLPLine
++- (BOOL)hasWordTiming {
++    if (self.words.count < 2) return NO;
++    // require at least two distinct, increasing start times
++    return self.words.lastObject.startTime > self.words.firstObject.startTime;
++}
+ @end
+ 
+ @implementation YLPResult
++- (BOOL)hasWordByWord {
++    for (YLPLine *l in self.lines) if (l.hasWordTiming) return YES;
++    return NO;
++}
+ @end
+ 
+ @implementation YLPSongInfo
+diff -ru '--exclude=.git' iOSRadiantLyricsTweak/control iOSRadiantLyricsTweak_wbw/control
+--- iOSRadiantLyricsTweak/control	2026-06-12 19:51:20.938018970 +0000
++++ iOSRadiantLyricsTweak_wbw/control	2026-06-13 00:52:55.861366924 +0000
+@@ -1,8 +1,8 @@
+ Package: com.youlyplus.tidal
+ Name: YouLy+ for TIDAL
+-Version: 10.0.0
+-Architecture: iphoneos-arm
+-Description: Line-by-line synced lyrics for TIDAL iOS, rendered in TIDAL's own native lyrics screen. Ports the YouLy+ userscript provider waterfall (LyricsPlus/KPoe mirrors, Radiant/Atomix, LRCLIB, KPoe catalog-normalize) to a native NSURLSession fetcher, then materializes a real Swift [LyricsSubtitle] array into the stock LyricsScene (ivar +0x130) so native sync, scroll, haptics, blur and RTL are reused unchanged. Keeps TIDAL's layout exactly as-is (no tinting, no custom UI); shows the native lyrics button when external lyrics are available. Translation, romanization and word-by-word are intentionally dropped (the native model is line-only).
++Version: 11.0.0
++Architecture: iphoneos-arm64
++Description: Line-by-line synced lyrics for TIDAL iOS, rendered in TIDAL's own native lyrics screen. Ports the YouLy+ userscript provider waterfall (LyricsPlus/KPoe mirrors, Radiant/Atomix, LRCLIB, KPoe catalog-normalize) to a native NSURLSession fetcher, then materializes a real Swift [LyricsSubtitle] array into the stock LyricsScene (ivar +0x130) so native sync, scroll, haptics, blur and RTL are reused unchanged. Keeps TIDAL's layout exactly as-is (no tinting, no custom UI); shows the native lyrics button when external lyrics are available. Adds word-by-word (karaoke) highlighting: because the native LyricsScene model is strictly line-level, a CADisplayLink layer (YLPKaraoke) repaints only the active line's native label each frame using per-word timing from Radiant/KPoe syllabus data, while line/scroll/focus/haptics stay native. Lines without word timing (e.g. LRCLIB) keep native line-level highlight. Translation and romanization remain out of scope.
+ Maintainer: YouLy+
+ Author: YouLy+ contributors / updated by Arena.ai Agent Mode
+ Section: Tweaks
